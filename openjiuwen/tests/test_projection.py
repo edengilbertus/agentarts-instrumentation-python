@@ -487,10 +487,11 @@ def test_agentarts_step_round_falls_back_to_turn_number(make_span):
     assert out.attributes["gen_ai.react.round"] == 4
 
 
-def test_agentarts_team_workflow_kind(make_span):
+def test_agentarts_team_root_agent_kind(make_span):
     span = make_span("team.alpha")
     out = project_span(span, Projection(preset="agentarts"))
-    assert out.attributes["gen_ai.span.kind"] == "WORKFLOW"
+    assert out.attributes["gen_ai.span.kind"] == "AGENT"
+    assert out.name == "invoke_agent openjiuwen team"
 
 
 def test_agentarts_existing_span_kind_preserved(make_span):
@@ -822,7 +823,10 @@ def test_agentarts_turn_input_skips_reminder_takes_last_user(make_span):
         + json.dumps(
             {
                 "source": "web",
+                "timestamp": "2026-11-19 10:00:00 (UTC+08:00, Asia/Shanghai)",
+                "preferred_response_language": "match",
                 "content": "Analyze the directory structure E:\\code\\jiuwen",
+                "type": "user input",
                 "origin_kind": "external_user_authored",
             },
             ensure_ascii=False,
@@ -1302,10 +1306,28 @@ def test_agentarts_task_dangling_marker_dropped(make_span):
     assert project_span(child, Projection(preset="agentarts")) is not None
     task = make_span(
         "agent.main_agent.task_iteration.1",
-        attributes={"openjiuwen.trajectory.record.kind": "step"},
         span_id=0xCCCC000000000001,
     )
     assert project_span(task, Projection(preset="agentarts")) is None
+
+
+def test_agentarts_task_marker_with_agent_attributes_kept(make_span):
+    """A task_iteration stamped as an agent turn is kept even when nothing
+    references it yet: the host may end it in the same instant as its only
+    child (spec-team-trace §14)."""
+    task = make_span(
+        "agent.main_agent.task_iteration.1",
+        attributes={
+            "gen_ai.operation.name": "invoke_agent",
+            "openjiuwen.trajectory.record.kind": "agent",
+            "gen_ai.agent.name": "main_agent",
+        },
+        span_id=0xCCCC000000000002,
+    )
+    out = project_span(task, Projection(preset="agentarts"))
+    assert out is not None
+    assert out.name == "task 1"
+    assert out.attributes["gen_ai.span.kind"] == "WORKFLOW"
 
 
 def test_agentarts_task_container_kept_when_referenced(make_span):

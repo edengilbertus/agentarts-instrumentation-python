@@ -614,10 +614,10 @@ def _extract_turn_input(raw: Any) -> str | None:
     - Take the **last** user message with non-empty text — in resumed
       sessions the first LLM span carries the full history and the new
       turn input sits at the end;
-    - jiuwenswarm wraps the real input in a
-      ``你收到一条消息：{json}`` envelope (``origin_kind=
-      external_user_authored``; the ``content`` field holds the raw
-      text); unwrap to the plain ``content`` when detected.
+    - jiuwenswarm wraps the real input in a lead-in plus a JSON
+      envelope (the lead-in varies by channel and language; the
+      ``content`` field holds the raw text); unwrap to the plain
+      ``content`` when detected.
 
     Non-JSON plain text is wrapped as a single user message (previous
     behavior unchanged).
@@ -665,7 +665,7 @@ def _extract_turn_input(raw: Any) -> str | None:
         )
         if content is None:
             continue
-        content = _unwrap_message_envelope(content)
+        content = _unwrap_host_envelope(content)
         return json.dumps(
             [{"role": "user", "parts": [{"type": "text", "content": content}]}],
             ensure_ascii=False,
@@ -679,26 +679,46 @@ _SYSTEM_REMINDER_PREFIX = "<system-reminder>"
 #: jiuwenswarm user-input envelope prefix; the ``{json}`` body's
 #: ``content`` field holds the raw text; ``origin_kind=
 #: external_user_authored`` marks real user messages.
-_MESSAGE_ENVELOPE_PREFIX = "你收到一条消息："
+#: Keys every host user-input envelope carries (workswarm
+#: ``root_context._REQUIRED_ENVELOPE_KEYS`` minus ``files_updated_by_user``,
+#: which the system channels leave out).
+_ENVELOPE_REQUIRED_KEYS = (
+    "source",
+    "timestamp",
+    "preferred_response_language",
+    "content",
+    "type",
+    "origin_kind",
+)
 
 
-def _unwrap_message_envelope(content: str) -> str:
-    """Unwrap jiuwenswarm's ``你收到一条消息：{json}`` envelope to the
-    raw ``content`` text.
+def _unwrap_host_envelope(content: Any) -> Any:
+    """Unwrap the host's user-input envelope to its ``content`` text.
 
-    Non-envelope content is returned as-is; so is an envelope with
-    broken JSON (an unwrap failure must not lose the input).
+    The envelope is a lead-in sentence followed by one JSON object. The
+    lead-in varies by channel and language (ordinary / cron / heartbeat /
+    agent_session, zh / en), so the envelope is recognized by its shape,
+    not its prefix: the first ``{`` must follow a non-empty lead-in, the
+    JSON must be an object carrying every required key with a non-empty
+    string ``content``, and nothing may follow it. Anything else (tool
+    arguments, ``<team-event>`` text, a broken envelope) is returned
+    unchanged — an unwrap failure must not lose the input.
     """
-    if not content.lstrip().startswith(_MESSAGE_ENVELOPE_PREFIX):
+    if not isinstance(content, str):
         return content
-    body = content.lstrip()[len(_MESSAGE_ENVELOPE_PREFIX) :].strip()
+    start = content.find("{")
+    if start <= 0 or not content[:start].strip():
+        return content
     try:
-        payload = json.loads(body)
+        payload, end = json.JSONDecoder().raw_decode(content[start:])
     except ValueError:
+        return content
+    if content[start + end :].strip():
         return content
     if (
         isinstance(payload, Mapping)
-        and isinstance(payload.get("content"), str)
+        and all(key in payload for key in _ENVELOPE_REQUIRED_KEYS)
+        and isinstance(payload["content"], str)
         and payload["content"]
     ):
         return payload["content"]
@@ -760,7 +780,17 @@ def _extract_langfuse_output(raw: Any) -> Any:
         raw = raw.decode("utf-8", "replace")
     if not isinstance(raw, str) or not raw.strip():
         return None
-    text = raw.strip()
+    payload = _parse_mapping_text(raw.strip())
+    if payload is None:
+        return None
+    output = payload.get("output")
+    if isinstance(output, str) and output.strip():
+        return output
+    return None
+
+
+def _parse_mapping_text(text: str) -> Mapping | None:
+    """Parse a ``{…}`` mapping written as loose JSON or as a Python dict repr."""
     if not text.startswith("{"):
         return None
     payload: Any = None
@@ -771,12 +801,28 @@ def _extract_langfuse_output(raw: Any) -> Any:
             payload = ast.literal_eval(text)
         except (ValueError, SyntaxError):
             return None
-    if not isinstance(payload, Mapping):
+    return payload if isinstance(payload, Mapping) else None
+
+
+#: Keys of the host's agent-result envelope in Team mode (spec-team-trace §15).
+_RESULT_ENVELOPE_KEYS = ("output", "result_type", "termination_reason")
+
+
+def _unwrap_result_envelope(raw: Any) -> str | None:
+    """Unwrap the host's agent-result envelope to its ``output`` text.
+
+    In Team mode one agent round's result is stored as
+    ``{"output": …, "result_type": …, "termination_reason": …}`` (JSON or a
+    Python dict repr). All three keys are required: an answer that merely
+    looks like a dict must stay verbatim.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    payload = _parse_mapping_text(raw.strip())
+    if payload is None or not all(key in payload for key in _RESULT_ENVELOPE_KEYS):
         return None
     output = payload.get("output")
-    if isinstance(output, str) and output.strip():
-        return output
-    return None
+    return output if isinstance(output, str) and output.strip() else None
 
 
 def _format_ask_user_content(arguments: Any) -> str:
@@ -850,6 +896,17 @@ _REACT_ITERATION = re.compile(r"react_iteration\.(\d+)$")
 #: task_iteration span name (container vs dangling-marker structure
 #: detection: see _ParentRefRegistry)
 _TASK_ITERATION = re.compile(r"^agent\..+\.task_iteration\.\d+$")
+
+
+def _is_empty_task_marker(attrs: Mapping[str, Any]) -> bool:
+    """Whether a task_iteration span carries nothing the platform can show.
+
+    Such a span is dropped when nothing references it. A span stamped as an
+    agent turn is kept even without child references: the host may end it in
+    the same instant as its only child, so "no child yet" says nothing about
+    whether it is a container (spec-team-trace §14).
+    """
+    return not any(attrs.get(key) for key in (K_OPERATION_NAME, K_RECORD_KIND, K_AGENT_NAME))
 
 
 def _flatten_system_instructions(raw: Any) -> str | None:
@@ -951,7 +1008,11 @@ def _derive_agentarts_kind(name: str, attrs: Mapping[str, Any]) -> str | None:
         return "STEP"
     if attrs.get(K_RECORD_KIND) == "inference" or attrs.get(K_OPERATION_NAME) in LLM_OPERATIONS:
         return "LLM"
-    if name.startswith("team.") or name.startswith("task."):
+    if name.startswith("team."):
+        # Team root: typed like the single-agent run root (spec-team-trace
+        # §13) so it carries the run's totals; task.* stays WORKFLOW.
+        return "AGENT"
+    if name.startswith("task."):
         return "WORKFLOW"
     return None
 
@@ -982,6 +1043,10 @@ def _rewrite_agent_span_name(name: str, attrs: Mapping[str, Any], kind: str | No
         tool_name = name[len("tool.") :]
         if tool_name:
             return f"execute_tool {tool_name}"
+    if kind == "AGENT" and name.startswith("team."):
+        # Team root: same fixed name as the single-agent root plus the team
+        # marker; the team name carries the session id (spec-team-trace §13).
+        return "invoke_agent openjiuwen team"
     if not name.startswith("agent."):
         return name
     segments = name.split(".")
@@ -1030,10 +1095,11 @@ def _apply_agentarts(
             attrs[K_SYSTEM_INSTRUCTIONS] = flattened
     span_id = span.get_span_context().span_id
     if not cluster_agent and K_INPUT_MESSAGES not in attrs:
-        # D1: host-written span.input → platform input.messages, verbatim
-        # (role user). A Team agent span takes its subtree's first LLM input
-        # instead (D7) and only falls back to this in the AGENT branch.
-        wrapped_input = _wrap_messages(attrs.get(K_OJ_SPAN_INPUT), "user")
+        # D1: host-written span.input → platform input.messages (role
+        # user), with a host envelope unwrapped to its content (§12). A
+        # Team agent span takes its subtree's first LLM input instead
+        # (D7) and only falls back to this in the AGENT branch.
+        wrapped_input = _wrap_messages(_unwrap_host_envelope(attrs.get(K_OJ_SPAN_INPUT)), "user")
         if wrapped_input is not None:
             attrs[K_INPUT_MESSAGES] = wrapped_input
     trace_id = span.get_span_context().trace_id
@@ -1061,7 +1127,7 @@ def _apply_agentarts(
                 if turn_input:
                     attrs[K_INPUT_MESSAGES] = turn_input
                 else:
-                    wrapped_input = _wrap_messages(attrs.get(K_OJ_SPAN_INPUT), "user")
+                    wrapped_input = _wrap_messages(_unwrap_host_envelope(attrs.get(K_OJ_SPAN_INPUT)), "user")
                     if wrapped_input is not None:
                         attrs[K_INPUT_MESSAGES] = wrapped_input
             tokens = _subtree.take_tokens(span_id)
@@ -1128,6 +1194,12 @@ def _apply_agentarts(
     #   namespace trimming).
     if K_OUTPUT_MESSAGES not in attrs:
         candidate = attrs.pop(K_OJ_SPAN_OUTPUT, None)
+        if name.startswith("team.") or cluster_agent:
+            # Team results arrive as the host's result envelope; show the
+            # answer, not the envelope (spec-team-trace §15).
+            unwrapped = _unwrap_result_envelope(candidate)
+            if unwrapped is not None:
+                candidate = unwrapped
         wrapped = _wrap_output_messages(candidate) if candidate is not None else None
         if wrapped is None and kind == "AGENT":
             raw = attrs.get(K_LANGFUSE_OUTPUT)
@@ -1318,11 +1390,15 @@ def derive_agentarts(
         # D3: Team monitor bookkeeping and context-compression events
         or scope in AGENTARTS_DROP_SCOPES
         or span.name.startswith(AGENTARTS_DROP_NAME_PREFIXES)
-        # Dangling task marker: no child references, no semantic
-        # content (dev-stable/0.1.16 shape, where react rounds hang
-        # directly on the AGENT root). The container shape (0.1.20,
-        # react rounds beneath it) IS referenced by child spans.
-        or (_TASK_ITERATION.match(span.name) and not _parent_refs.contains(span_id))
+        # Dangling task marker: no child references and no agent
+        # attributes at all. An attributed agent span is always kept —
+        # the host can end it in the same instant as its only child, and
+        # which of the two projects first is the host's call (spec §14).
+        or (
+            _TASK_ITERATION.match(span.name)
+            and not _parent_refs.contains(span_id)
+            and _is_empty_task_marker(attrs)
+        )
     ):
         # Not reported to the platform (transform.py semantics). The bucket
         # still goes to the parent so a filtered span can't break the
@@ -1349,8 +1425,20 @@ def derive_agentarts(
         session_id = attrs.get(K_SESSION_ID)
         if session_id and K_CONVERSATION_ID not in attrs:
             attrs[K_CONVERSATION_ID] = session_id
+    # Team root (spec-team-trace §13): an AGENT root like the single-agent
+    # one, so it consumes the trace-level registries. Its own outcome must
+    # stay out of the child-failure registry, or its final OK marks every
+    # earlier failure as recovered and the root can never escalate.
+    team_root = span.name.startswith("team.")
+    if team_root:
+        attrs.setdefault(K_OPERATION_NAME, "invoke_agent")
     span_status = span.status
-    if not legacy_root and attrs.get(K_TRACE_ROOT) is not True and span_status is not None:
+    if (
+        not legacy_root
+        and not team_root
+        and attrs.get(K_TRACE_ROOT) is not True
+        and span_status is not None
+    ):
         code = span_status.status_code
         if code == StatusCode.ERROR or code == StatusCode.OK:
             _error_aggregator.record(
