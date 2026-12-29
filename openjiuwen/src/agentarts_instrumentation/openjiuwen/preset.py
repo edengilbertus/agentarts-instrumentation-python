@@ -73,6 +73,10 @@ K_OJ_TTFT_MS = "openjiuwen.gen_ai.response.time_to_first_token_ms"
 #: float seconds*1000 (measured 302.80165) — the platform field is int ms.
 K_TTFT_MS = "gen_ai.response.time_to_first_token_ms"
 K_OJ_SPAN_OUTPUT = "openjiuwen.span.output"
+K_OJ_SPAN_INPUT = "openjiuwen.span.input"
+#: Team rail's member identity: only Team agent-tier spans carry it
+#: (single-agent ones carry no ``agentteam.*`` key at all).
+K_AGENTTEAM_MEMBER_NAME = "agentteam.member.name"
 #: Langfuse mirror key: openjiuwen 0.1.16 run spans do not write
 #: ``span.output``; the final answer only lives in that key's JSON
 #: wrapper (extracted during derivation; see ``_extract_langfuse_output``).
@@ -124,6 +128,20 @@ AGENTARTS_DROP_SPANS: frozenset[str] = frozenset(
         "llm.reasoning",
     }
 )
+
+#: Tracer scopes whose spans are host bookkeeping, not the run's work
+#: (spec-team-trace.md D3): the Team monitor's task / member / msg / event
+#: spans and the context-compression trajectory events. Exact match — the
+#: Team root's scope has no ``.monitor`` and LLM spans' no ``.context``.
+AGENTARTS_DROP_SCOPES: frozenset[str] = frozenset(
+    {
+        "openjiuwen.agent_teams.observability.monitor",
+        "openjiuwen.extensions.observability.context",
+    }
+)
+#: Name prefixes of gateway / workswarm internal spans (D3). ``team-``
+#: (dash) is not the Team root's ``team.`` (dot).
+AGENTARTS_DROP_NAME_PREFIXES: tuple[str, ...] = ("gw.", "team-")
 
 #: Redundant attributes trimmed by the preset (design.md §4.3.6,
 #: centralized for easy correction).
@@ -352,6 +370,144 @@ class _TraceErrorAggregator:
 _error_aggregator = _TraceErrorAggregator()
 
 
+class _SubtreeAggregator:
+    """Per-span buckets rolled up to the parent when a span projects
+    (bounded, thread-safe) — Team agent spans (spec-team-trace.md D7).
+
+    A Team trace has no AGENT root, so the trace-level aggregators have no
+    consumer; each agent span instead takes what its own subtree produced.
+    Projection runs in span-end order (children first), so every span adds
+    its own contribution and then hands its bucket to ``parent_span_id``:
+    LLM tokens and the earliest-starting LLM's turn input travel up through
+    the react steps, and the last-failure / recovered flag follows the same
+    policy as ``_TraceErrorAggregator``, per subtree.
+    """
+
+    def __init__(self, capacity: int = 4096) -> None:
+        self._lock = threading.Lock()
+        self._cache: OrderedDict[int, dict[str, Any]] = OrderedDict()
+        self._capacity = capacity
+
+    def _bucket(self, span_id: int) -> dict[str, Any]:
+        entry = self._cache.get(span_id)
+        if entry is None:
+            entry = {"tokens": None, "input": None, "error": None, "ok": False}
+            self._cache[span_id] = entry
+            if len(self._cache) > self._capacity:
+                self._cache.popitem(last=False)
+        return entry
+
+    def add_tokens(
+        self,
+        span_id: int,
+        input_tokens: int | None,
+        output_tokens: int | None,
+        cache_read_tokens: int | None = None,
+        cache_creation_tokens: int | None = None,
+    ) -> None:
+        if (
+            input_tokens is None
+            and output_tokens is None
+            and cache_read_tokens is None
+            and cache_creation_tokens is None
+        ):
+            return
+        with self._lock:
+            entry = self._bucket(span_id)
+            tokens = entry["tokens"]
+            if tokens is None:
+                tokens = {"input": 0, "output": 0, "cache_read": 0, "cache_creation": 0}
+                entry["tokens"] = tokens
+            for key, value in (
+                ("input", input_tokens),
+                ("output", output_tokens),
+                ("cache_read", cache_read_tokens),
+                ("cache_creation", cache_creation_tokens),
+            ):
+                if value:
+                    tokens[key] += value
+
+    def record_input(self, span_id: int, start_time: int, input_text: str) -> None:
+        """Remember the turn input of the earliest-starting LLM seen so far."""
+        with self._lock:
+            entry = self._bucket(span_id)
+            current = entry["input"]
+            if current is None or start_time < current[0]:
+                entry["input"] = (start_time, input_text)
+
+    def record_status(self, span_id: int, span_name: str, *, is_error: bool) -> None:
+        """Record this span's own outcome: a failure resets the subtree's
+        flag, a success marks an earlier failure as recovered."""
+        with self._lock:
+            entry = self._bucket(span_id)
+            if is_error:
+                entry["error"] = [span_name, False]
+            else:
+                entry["ok"] = True
+                if entry["error"] is not None:
+                    entry["error"][1] = True
+
+    def take_input(self, span_id: int) -> str | None:
+        with self._lock:
+            entry = self._cache.get(span_id)
+            if entry is None or entry["input"] is None:
+                return None
+            value = entry["input"][1]
+            entry["input"] = None
+            return value
+
+    def take_tokens(self, span_id: int) -> dict[str, int] | None:
+        with self._lock:
+            entry = self._cache.get(span_id)
+            if entry is None:
+                return None
+            value = entry["tokens"]
+            entry["tokens"] = None
+            return value
+
+    def take_error(self, span_id: int) -> list | None:
+        with self._lock:
+            entry = self._cache.get(span_id)
+            if entry is None:
+                return None
+            value = entry["error"]
+            entry["error"] = None
+            return value
+
+    def roll_up(self, span_id: int, parent_span_id: int | None) -> None:
+        """Hand this span's bucket to its parent (a later event wins for the
+        failure flag, matching end order)."""
+        if parent_span_id is None:
+            return
+        with self._lock:
+            entry = self._cache.pop(span_id, None)
+            if entry is None:
+                return
+            parent = self._bucket(parent_span_id)
+            if entry["tokens"] is not None:
+                if parent["tokens"] is None:
+                    parent["tokens"] = entry["tokens"]
+                else:
+                    for key, value in entry["tokens"].items():
+                        parent["tokens"][key] += value
+            if entry["input"] is not None:
+                current = parent["input"]
+                if current is None or entry["input"][0] < current[0]:
+                    parent["input"] = entry["input"]
+            if entry["error"] is not None:
+                parent["error"] = entry["error"]
+            elif entry["ok"] and parent["error"] is not None:
+                # a successful child ended after the parent's last failure
+                parent["error"][1] = True
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+
+_subtree = _SubtreeAggregator()
+
+
 class _ParentRefRegistry:
     """Cross-span parent reference tracking (bounded, thread-safe) —
     task_iteration structure detection.
@@ -458,10 +614,10 @@ def _extract_turn_input(raw: Any) -> str | None:
     - Take the **last** user message with non-empty text — in resumed
       sessions the first LLM span carries the full history and the new
       turn input sits at the end;
-    - jiuwenswarm wraps the real input in a
-      ``你收到一条消息：{json}`` envelope (``origin_kind=
-      external_user_authored``; the ``content`` field holds the raw
-      text); unwrap to the plain ``content`` when detected.
+    - jiuwenswarm wraps the real input in a lead-in plus a JSON
+      envelope (the lead-in varies by channel and language; the
+      ``content`` field holds the raw text); unwrap to the plain
+      ``content`` when detected.
 
     Non-JSON plain text is wrapped as a single user message (previous
     behavior unchanged).
@@ -509,7 +665,7 @@ def _extract_turn_input(raw: Any) -> str | None:
         )
         if content is None:
             continue
-        content = _unwrap_message_envelope(content)
+        content = _unwrap_host_envelope(content)
         return json.dumps(
             [{"role": "user", "parts": [{"type": "text", "content": content}]}],
             ensure_ascii=False,
@@ -523,40 +679,55 @@ _SYSTEM_REMINDER_PREFIX = "<system-reminder>"
 #: jiuwenswarm user-input envelope prefix; the ``{json}`` body's
 #: ``content`` field holds the raw text; ``origin_kind=
 #: external_user_authored`` marks real user messages.
-_MESSAGE_ENVELOPE_PREFIX = "你收到一条消息："
+#: Keys every host user-input envelope carries (workswarm
+#: ``root_context._REQUIRED_ENVELOPE_KEYS`` minus ``files_updated_by_user``,
+#: which the system channels leave out).
+_ENVELOPE_REQUIRED_KEYS = (
+    "source",
+    "timestamp",
+    "preferred_response_language",
+    "content",
+    "type",
+    "origin_kind",
+)
 
 
-def _unwrap_message_envelope(content: str) -> str:
-    """Unwrap jiuwenswarm's ``你收到一条消息：{json}`` envelope to the
-    raw ``content`` text.
+def _unwrap_host_envelope(content: Any) -> Any:
+    """Unwrap the host's user-input envelope to its ``content`` text.
 
-    Non-envelope content is returned as-is; so is an envelope with
-    broken JSON (an unwrap failure must not lose the input).
+    The envelope is a lead-in sentence followed by one JSON object. The
+    lead-in varies by channel and language (ordinary / cron / heartbeat /
+    agent_session, zh / en), so the envelope is recognized by its shape,
+    not its prefix: the first ``{`` must follow a non-empty lead-in, the
+    JSON must be an object carrying every required key with a non-empty
+    string ``content``, and nothing may follow it. Anything else (tool
+    arguments, ``<team-event>`` text, a broken envelope) is returned
+    unchanged — an unwrap failure must not lose the input.
     """
-    if not content.lstrip().startswith(_MESSAGE_ENVELOPE_PREFIX):
+    if not isinstance(content, str):
         return content
-    body = content.lstrip()[len(_MESSAGE_ENVELOPE_PREFIX) :].strip()
+    start = content.find("{")
+    if start <= 0 or not content[:start].strip():
+        return content
     try:
-        payload = json.loads(body)
+        payload, end = json.JSONDecoder().raw_decode(content[start:])
     except ValueError:
+        return content
+    if content[start + end :].strip():
         return content
     if (
         isinstance(payload, Mapping)
-        and isinstance(payload.get("content"), str)
+        and all(key in payload for key in _ENVELOPE_REQUIRED_KEYS)
+        and isinstance(payload["content"], str)
         and payload["content"]
     ):
         return payload["content"]
     return content
 
 
-def _wrap_output_messages(raw: Any) -> str | None:
-    """Wrap a plain-text AGENT answer as platform-structured messages
-    (consistent with LLM spans).
-
-    The host's ``openjiuwen.span.output`` is plain text
-    (``stamp_run_output``); already-structured ``[{...}]`` lists pass
-    through unchanged.
-    """
+def _wrap_messages(raw: Any, role: str) -> str | None:
+    """Wrap plain text as platform-structured messages with *role*;
+    already-structured ``[{...}]`` lists pass through unchanged."""
     if isinstance(raw, (bytes, bytearray)):
         raw = raw.decode("utf-8", "replace")
     if not isinstance(raw, str) or not raw.strip():
@@ -570,9 +741,20 @@ def _wrap_output_messages(raw: Any) -> str | None:
         except ValueError:
             pass
     return json.dumps(
-        [{"role": "assistant", "parts": [{"type": "text", "content": text}]}],
+        [{"role": role, "parts": [{"type": "text", "content": text}]}],
         ensure_ascii=False,
     )
+
+
+def _wrap_output_messages(raw: Any) -> str | None:
+    """Wrap a plain-text AGENT answer as platform-structured messages
+    (consistent with LLM spans).
+
+    The host's ``openjiuwen.span.output`` is plain text
+    (``stamp_run_output``); already-structured ``[{...}]`` lists pass
+    through unchanged.
+    """
+    return _wrap_messages(raw, "assistant")
 
 
 def _extract_langfuse_output(raw: Any) -> Any:
@@ -598,7 +780,17 @@ def _extract_langfuse_output(raw: Any) -> Any:
         raw = raw.decode("utf-8", "replace")
     if not isinstance(raw, str) or not raw.strip():
         return None
-    text = raw.strip()
+    payload = _parse_mapping_text(raw.strip())
+    if payload is None:
+        return None
+    output = payload.get("output")
+    if isinstance(output, str) and output.strip():
+        return output
+    return None
+
+
+def _parse_mapping_text(text: str) -> Mapping | None:
+    """Parse a ``{…}`` mapping written as loose JSON or as a Python dict repr."""
     if not text.startswith("{"):
         return None
     payload: Any = None
@@ -609,12 +801,28 @@ def _extract_langfuse_output(raw: Any) -> Any:
             payload = ast.literal_eval(text)
         except (ValueError, SyntaxError):
             return None
-    if not isinstance(payload, Mapping):
+    return payload if isinstance(payload, Mapping) else None
+
+
+#: Keys of the host's agent-result envelope in Team mode (spec-team-trace §15).
+_RESULT_ENVELOPE_KEYS = ("output", "result_type", "termination_reason")
+
+
+def _unwrap_result_envelope(raw: Any) -> str | None:
+    """Unwrap the host's agent-result envelope to its ``output`` text.
+
+    In Team mode one agent round's result is stored as
+    ``{"output": …, "result_type": …, "termination_reason": …}`` (JSON or a
+    Python dict repr). All three keys are required: an answer that merely
+    looks like a dict must stay verbatim.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    payload = _parse_mapping_text(raw.strip())
+    if payload is None or not all(key in payload for key in _RESULT_ENVELOPE_KEYS):
         return None
     output = payload.get("output")
-    if isinstance(output, str) and output.strip():
-        return output
-    return None
+    return output if isinstance(output, str) and output.strip() else None
 
 
 def _format_ask_user_content(arguments: Any) -> str:
@@ -690,6 +898,17 @@ _REACT_ITERATION = re.compile(r"react_iteration\.(\d+)$")
 _TASK_ITERATION = re.compile(r"^agent\..+\.task_iteration\.\d+$")
 
 
+def _is_empty_task_marker(attrs: Mapping[str, Any]) -> bool:
+    """Whether a task_iteration span carries nothing the platform can show.
+
+    Such a span is dropped when nothing references it. A span stamped as an
+    agent turn is kept even without child references: the host may end it in
+    the same instant as its only child, so "no child yet" says nothing about
+    whether it is a container (spec-team-trace §14).
+    """
+    return not any(attrs.get(key) for key in (K_OPERATION_NAME, K_RECORD_KIND, K_AGENT_NAME))
+
+
 def _flatten_system_instructions(raw: Any) -> str | None:
     """Flatten parts-array system instructions into plain text.
 
@@ -753,6 +972,17 @@ def _is_legacy_root(span: ReadableSpan) -> bool:
     )
 
 
+def _is_cluster_agent_span(attrs: Mapping[str, Any]) -> bool:
+    """Whether the span is an agent-tier span of a Team run (D7): the rail's
+    ``record.kind=agent`` + ``invoke_agent`` plus the Team rail's member
+    identity. Single-agent agent-tier spans carry no ``agentteam.*`` key."""
+    return (
+        attrs.get(K_RECORD_KIND) == "agent"
+        and attrs.get(K_OPERATION_NAME) == "invoke_agent"
+        and bool(attrs.get(K_AGENTTEAM_MEMBER_NAME))
+    )
+
+
 def _derive_agentarts_kind(name: str, attrs: Mapping[str, Any]) -> str | None:
     """Derive gen_ai.span.kind (design.md §4.3.1; priority
     AGENT>TOOL>STEP>LLM>WORKFLOW).
@@ -762,10 +992,12 @@ def _derive_agentarts_kind(name: str, attrs: Mapping[str, Any]) -> str | None:
     if attrs.get(K_TRACE_ROOT) is True or attrs.get(K_RECORD_KIND) == "turn":
         return "AGENT"
     if attrs.get(K_RECORD_KIND) == "agent":
-        # rail agent tier (task_iteration / invoke): a container below the run
-        # root, typed so the tree has no untyped node. It must not reach the
-        # AGENT branch, which consumes the root's cross-span aggregates.
-        return "WORKFLOW"
+        # rail agent tier (task_iteration / invoke): in a single-agent run it
+        # is a container below the run root, typed so the tree has no untyped
+        # node — it must not reach the AGENT branch, which consumes the
+        # root's cross-span aggregates. In a Team run it is the agent itself
+        # (D7); its aggregates come from its own subtree, not the trace.
+        return "AGENT" if _is_cluster_agent_span(attrs) else "WORKFLOW"
     if (
         K_TOOL_NAME in attrs
         or attrs.get(K_OPERATION_NAME) == "execute_tool"
@@ -776,7 +1008,11 @@ def _derive_agentarts_kind(name: str, attrs: Mapping[str, Any]) -> str | None:
         return "STEP"
     if attrs.get(K_RECORD_KIND) == "inference" or attrs.get(K_OPERATION_NAME) in LLM_OPERATIONS:
         return "LLM"
-    if name.startswith("team.") or name.startswith("task."):
+    if name.startswith("team."):
+        # Team root: typed like the single-agent run root (spec-team-trace
+        # §13) so it carries the run's totals; task.* stays WORKFLOW.
+        return "AGENT"
+    if name.startswith("task."):
         return "WORKFLOW"
     return None
 
@@ -807,6 +1043,10 @@ def _rewrite_agent_span_name(name: str, attrs: Mapping[str, Any], kind: str | No
         tool_name = name[len("tool.") :]
         if tool_name:
             return f"execute_tool {tool_name}"
+    if kind == "AGENT" and name.startswith("team."):
+        # Team root: same fixed name as the single-agent root plus the team
+        # marker; the team name carries the session id (spec-team-trace §13).
+        return "invoke_agent openjiuwen team"
     if not name.startswith("agent."):
         return name
     segments = name.split(".")
@@ -814,7 +1054,13 @@ def _rewrite_agent_span_name(name: str, attrs: Mapping[str, Any], kind: str | No
         return name
     op = str(attrs.get(K_OPERATION_NAME) or "").strip()
     if kind == "AGENT" or attrs.get(K_TRACE_ROOT) is True:
-        return f"{op or 'invoke_agent'} openjiuwen"
+        if attrs.get(K_RECORD_KIND) != "agent":
+            return f"{op or 'invoke_agent'} openjiuwen"
+        # Team agent span (D7): the agent's own name is the display name;
+        # without one, fall through to the invoke / task_iteration naming.
+        agent_name = str(attrs.get(K_AGENT_NAME) or "").strip()
+        if agent_name:
+            return agent_name
     if len(segments) == 3 and segments[2] == "invoke":
         return f"{op or 'invoke'} {segments[1]}"
     if len(segments) == 4 and segments[2] == "task_iteration":
@@ -829,7 +1075,12 @@ def _rewrite_agent_span_name(name: str, attrs: Mapping[str, Any], kind: str | No
 
 
 def _apply_agentarts(
-    span: ReadableSpan, name: str, attrs: dict[str, Any], *, legacy_root: bool = False
+    span: ReadableSpan,
+    name: str,
+    attrs: dict[str, Any],
+    *,
+    legacy_root: bool = False,
+    cluster_agent: bool = False,
 ) -> None:
     """Apply the AgentArts preset's derivations and built-in key-name
     fixes (mutates the projected clone in place)."""
@@ -842,33 +1093,56 @@ def _apply_agentarts(
         flattened = _flatten_system_instructions(attrs.get(K_SYSTEM_INSTRUCTIONS))
         if flattened is not None:
             attrs[K_SYSTEM_INSTRUCTIONS] = flattened
+    span_id = span.get_span_context().span_id
+    if not cluster_agent and K_INPUT_MESSAGES not in attrs:
+        # D1: host-written span.input → platform input.messages (role
+        # user), with a host envelope unwrapped to its content (§12). A
+        # Team agent span takes its subtree's first LLM input instead
+        # (D7) and only falls back to this in the AGENT branch.
+        wrapped_input = _wrap_messages(_unwrap_host_envelope(attrs.get(K_OJ_SPAN_INPUT)), "user")
+        if wrapped_input is not None:
+            attrs[K_INPUT_MESSAGES] = wrapped_input
     trace_id = span.get_span_context().trace_id
     if kind == "LLM":
         turn_input = _extract_turn_input(attrs.get(K_INPUT_MESSAGES))
         if turn_input:
             _input_aggregator.record(trace_id, turn_input)
+            _subtree.record_input(span_id, span.start_time, turn_input)
         question = _extract_ask_user_question(attrs.get(K_OUTPUT_MESSAGES))
         if question:
             _askuser_aggregator.record(trace_id, question)
-        _token_aggregator.add(
-            trace_id,
+        usage = (
             _as_int(attrs.get(K_USAGE_INPUT)),
             _as_int(attrs.get(K_USAGE_OUTPUT)),
             _as_int(attrs.get(K_USAGE_CACHE_READ)),
             _as_int(attrs.get(K_USAGE_CACHE_CREATION)),
         )
+        _token_aggregator.add(trace_id, *usage)
+        _subtree.add_tokens(span_id, *usage)
     elif kind == "AGENT":
-        if K_INPUT_MESSAGES not in attrs:
-            turn_input = _input_aggregator.take(trace_id)
-            if turn_input:
-                attrs[K_INPUT_MESSAGES] = turn_input
-        # Token usage: consume the sums accumulated from this trace's
-        # LLM spans (LLM ends first and is projected first; the AGENT
-        # root ends last and is projected last). Host-written values
-        # are never overwritten. cache_read/cache_creation are also
-        # aggregated (user request 2026-11-21; the host only writes
-        # them on LLM spans).
-        tokens = _token_aggregator.take(trace_id)
+        if cluster_agent:
+            # D7: this agent's own subtree, not the trace.
+            if K_INPUT_MESSAGES not in attrs:
+                turn_input = _subtree.take_input(span_id)
+                if turn_input:
+                    attrs[K_INPUT_MESSAGES] = turn_input
+                else:
+                    wrapped_input = _wrap_messages(_unwrap_host_envelope(attrs.get(K_OJ_SPAN_INPUT)), "user")
+                    if wrapped_input is not None:
+                        attrs[K_INPUT_MESSAGES] = wrapped_input
+            tokens = _subtree.take_tokens(span_id)
+        else:
+            if K_INPUT_MESSAGES not in attrs:
+                turn_input = _input_aggregator.take(trace_id)
+                if turn_input:
+                    attrs[K_INPUT_MESSAGES] = turn_input
+            # Token usage: consume the sums accumulated from this trace's
+            # LLM spans (LLM ends first and is projected first; the AGENT
+            # root ends last and is projected last). Host-written values
+            # are never overwritten. cache_read/cache_creation are also
+            # aggregated (user request 2026-11-21; the host only writes
+            # them on LLM spans).
+            tokens = _token_aggregator.take(trace_id)
         if tokens is not None:
             if K_USAGE_INPUT not in attrs:
                 attrs[K_USAGE_INPUT] = tokens["input"]
@@ -878,10 +1152,11 @@ def _apply_agentarts(
                 attrs[K_USAGE_CACHE_READ] = tokens["cache_read"]
             if K_USAGE_CACHE_CREATION not in attrs:
                 attrs[K_USAGE_CACHE_CREATION] = tokens["cache_creation"]
-        # Trace wrap-up: release this trace's react round counter (the
-        # bounded registry is the safety net; the normal path releases
-        # right at root projection).
-        _round_counter.release(trace_id)
+        if not cluster_agent:
+            # Trace wrap-up: release this trace's react round counter (the
+            # bounded registry is the safety net; the normal path releases
+            # right at root projection).
+            _round_counter.release(trace_id)
     if kind == "AGENT" and K_AGENT_NAME not in attrs:
         # Agent name falls back to openjiuwen.agent.mode, then to the legacy
         # opener's jiuwenswarm.mode; skipped when missing (can be supplied
@@ -919,6 +1194,12 @@ def _apply_agentarts(
     #   namespace trimming).
     if K_OUTPUT_MESSAGES not in attrs:
         candidate = attrs.pop(K_OJ_SPAN_OUTPUT, None)
+        if name.startswith("team.") or cluster_agent:
+            # Team results arrive as the host's result envelope; show the
+            # answer, not the envelope (spec-team-trace §15).
+            unwrapped = _unwrap_result_envelope(candidate)
+            if unwrapped is not None:
+                candidate = unwrapped
         wrapped = _wrap_output_messages(candidate) if candidate is not None else None
         if wrapped is None and kind == "AGENT":
             raw = attrs.get(K_LANGFUSE_OUTPUT)
@@ -1099,21 +1380,30 @@ def derive_agentarts(
     # the evidence for task_iteration dangling-marker detection
     # (§4.3.7a, _ParentRefRegistry).
     parent = span.parent
+    parent_id = parent.span_id if parent is not None else None
+    span_id = span.get_span_context().span_id
     if parent is not None:
         _parent_refs.record(parent.span_id)
-    if span.name in AGENTARTS_DROP_SPANS:
-        # Intentional filter (transform.py semantics): this span is
-        # not reported to the platform
-        return DerivationOutcome(filter=True)
+    scope = getattr(span.instrumentation_scope, "name", "") or ""
     if (
-        _TASK_ITERATION.match(span.name)
-        and not _parent_refs.contains(span.get_span_context().span_id)
+        span.name in AGENTARTS_DROP_SPANS
+        # D3: Team monitor bookkeeping and context-compression events
+        or scope in AGENTARTS_DROP_SCOPES
+        or span.name.startswith(AGENTARTS_DROP_NAME_PREFIXES)
+        # Dangling task marker: no child references and no agent
+        # attributes at all. An attributed agent span is always kept —
+        # the host can end it in the same instant as its only child, and
+        # which of the two projects first is the host's call (spec §14).
+        or (
+            _TASK_ITERATION.match(span.name)
+            and not _parent_refs.contains(span_id)
+            and _is_empty_task_marker(attrs)
+        )
     ):
-        # Dangling task marker: no child references, no semantic
-        # content (dev-stable/0.1.16 shape, where react rounds hang
-        # directly on the AGENT root) — not exported. The container
-        # shape (0.1.20, react rounds beneath it) IS referenced by
-        # child spans → never reaches this branch.
+        # Not reported to the platform (transform.py semantics). The bucket
+        # still goes to the parent so a filtered span can't break the
+        # subtree roll-up chain.
+        _subtree.roll_up(span_id, parent_id)
         return DerivationOutcome(filter=True)
     # Child failure/success registry (consumed at AGENT root
     # projection, §4.3.9 plan B): count only spans that are
@@ -1135,8 +1425,20 @@ def derive_agentarts(
         session_id = attrs.get(K_SESSION_ID)
         if session_id and K_CONVERSATION_ID not in attrs:
             attrs[K_CONVERSATION_ID] = session_id
+    # Team root (spec-team-trace §13): an AGENT root like the single-agent
+    # one, so it consumes the trace-level registries. Its own outcome must
+    # stay out of the child-failure registry, or its final OK marks every
+    # earlier failure as recovered and the root can never escalate.
+    team_root = span.name.startswith("team.")
+    if team_root:
+        attrs.setdefault(K_OPERATION_NAME, "invoke_agent")
     span_status = span.status
-    if not legacy_root and attrs.get(K_TRACE_ROOT) is not True and span_status is not None:
+    if (
+        not legacy_root
+        and not team_root
+        and attrs.get(K_TRACE_ROOT) is not True
+        and span_status is not None
+    ):
         code = span_status.status_code
         if code == StatusCode.ERROR or code == StatusCode.OK:
             _error_aggregator.record(
@@ -1144,7 +1446,8 @@ def derive_agentarts(
                 span.name,
                 is_error=code == StatusCode.ERROR,
             )
-    _apply_agentarts(span, span.name, attrs, legacy_root=legacy_root)
+    cluster_agent = _is_cluster_agent_span(attrs)
+    _apply_agentarts(span, span.name, attrs, legacy_root=legacy_root, cluster_agent=cluster_agent)
     # AGENT root status escalation (child failure propagation,
     # §4.3.9 plan B): child spans end and are projected first; the
     # root ends and is projected last. Terminal failure (no
@@ -1157,11 +1460,14 @@ def derive_agentarts(
     # traces are consumed by the first AGENT span to arrive (same
     # limit as the token/input aggregators).
     upgraded_status: Status | None = None
+    own_error = span_status is not None and span_status.status_code == StatusCode.ERROR
     if attrs.get(K_SPAN_KIND) == "AGENT":
-        child_error = _error_aggregator.take(span.get_span_context().trace_id)
-        if child_error is not None and (
-            span.status is None or span.status.status_code != StatusCode.ERROR
-        ):
+        child_error = (
+            _subtree.take_error(span_id)
+            if cluster_agent
+            else _error_aggregator.take(span.get_span_context().trace_id)
+        )
+        if child_error is not None and not own_error:
             last_failed, recovered = child_error
             if recovered:
                 # Self-healed: failure visibility is preserved via
@@ -1172,6 +1478,15 @@ def derive_agentarts(
                 upgraded_status = Status(
                     StatusCode.ERROR, f"child span failed: {last_failed}"
                 )
+                own_error = True
+    # Subtree roll-up (D7): record this span's own outcome, then hand the
+    # bucket to the parent — children project first, so the parent's bucket
+    # sees them in end order.
+    if own_error:
+        _subtree.record_status(span_id, span.name, is_error=True)
+    elif span_status is not None and span_status.status_code == StatusCode.OK:
+        _subtree.record_status(span_id, span.name, is_error=False)
+    _subtree.roll_up(span_id, parent_id)
     # Display-name compression (§4.3.8): must run before namespace
     # trimming — one of the rewrite inputs, openjiuwen.trace.root,
     # disappears after trimming. The original span and the local

@@ -209,7 +209,7 @@ def _metrics_config(settings: dict[str, str], agent_id: str):
     # span by the derivation.
     attributes = {
         L_RESOURCE_ID: agent_id,
-        L_RESOURCE_TYPE: settings.get(ENV_RESOURCE_TYPE) or "agent",
+        L_RESOURCE_TYPE: settings.get(ENV_RESOURCE_TYPE) or "api",
         L_PROBE_VERSION: __version__,
     }
     if settings.get(ENV_LABEL_PROJECT_ID):
@@ -409,6 +409,97 @@ def _enable_log_trace_lookup(settings: dict[str, str]) -> None:
     _LOG_TRACE_ENABLED = True
 
 
+#: workswarm's runtime heartbeat owner: ``AgentRuntime.run_heartbeat`` awaits
+#: one heartbeat turn under its deadline, without the scheduler's finalization.
+_HEARTBEAT_RUNTIME_MODULE = "jiuwenswarm.runtime.service"
+_HEARTBEAT_RUNTIME_CLASS = "AgentRuntime"
+_HEARTBEAT_RUN_METHOD = "run_heartbeat"
+_HEARTBEAT_PATCH_ATTR = "_agentarts_heartbeat_metric_suppression"
+_HEARTBEAT_SUPPRESSION_DONE = False
+_HEARTBEAT_SUPPRESSION_WARNED = False
+
+
+def _wrap_heartbeat_run(orig):
+    """Wrap one heartbeat turn: while it executes, the session's spans derive
+    no metrics."""
+    from .metrics import (
+        heartbeat_turn_enter,
+        heartbeat_turn_exit,
+        heartbeat_turn_suppressed,
+    )
+
+    async def wrapper(self, request, *args, **kwargs):
+        session_id = str(getattr(request, "session_id", "") or "")
+        if not session_id:
+            return await orig(self, request, *args, **kwargs)
+        heartbeat_turn_enter(session_id)
+        try:
+            return await orig(self, request, *args, **kwargs)
+        finally:
+            suppressed = heartbeat_turn_suppressed(session_id)
+            heartbeat_turn_exit(session_id)
+            print(
+                f"{_TAG} heartbeat turn ended: session {session_id}, "
+                f"{suppressed} span(s) suppressed",
+                file=sys.stderr,
+            )
+
+    return wrapper
+
+
+def _install_heartbeat_metric_suppression() -> None:
+    """Heartbeat turns keep exporting spans but derive no metrics.
+
+    Best-effort: any failure prints one line and leaves the current behavior
+    (metrics still derived); retried on the next host init until installed.
+    """
+    global _HEARTBEAT_SUPPRESSION_DONE, _HEARTBEAT_SUPPRESSION_WARNED
+    if _HEARTBEAT_SUPPRESSION_DONE:
+        return
+    try:
+        module = importlib.import_module(_HEARTBEAT_RUNTIME_MODULE)
+        cls = getattr(module, _HEARTBEAT_RUNTIME_CLASS)
+        orig = getattr(cls, _HEARTBEAT_RUN_METHOD)
+        if not getattr(cls, _HEARTBEAT_PATCH_ATTR, False):
+            setattr(cls, _HEARTBEAT_RUN_METHOD, _wrap_heartbeat_run(orig))
+            setattr(cls, _HEARTBEAT_PATCH_ATTR, True)
+        _HEARTBEAT_SUPPRESSION_DONE = True
+    except Exception as exc:  # noqa: BLE001 - injection failure must not block startup
+        if not _HEARTBEAT_SUPPRESSION_WARNED:
+            _HEARTBEAT_SUPPRESSION_WARNED = True
+            print(f"{_TAG} heartbeat metric suppression not installed: {exc}", file=sys.stderr)
+
+
+class _ResettableExporter:
+    """Forwards the SpanExporter API and remembers ``shutdown``.
+
+    The host shuts the probe's exporter down together with its provider;
+    a shut-down BufferedOtlpExporter rejects every later export, so the
+    probe builds a fresh one on the next init (spec-team-trace §11.5).
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.closed = False
+
+    @property
+    def exporter(self):
+        return self._inner
+
+    def export(self, spans):
+        return self._inner.export(spans)
+
+    def force_flush(self, timeout_millis=30000):
+        return self._inner.force_flush(timeout_millis)
+
+    def shutdown(self):
+        self.closed = True
+        return self._inner.shutdown()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
 def main() -> bool:  # noqa: C901 - kept structurally identical to the examples version on purpose
     """Register the deferred injection hook; returns whether armed."""
     settings = _load_settings(default_env_file=_default_env_file())
@@ -445,7 +536,7 @@ def main() -> bool:  # noqa: C901 - kept structurally identical to the examples 
     # Platform common attributes (official field mapping table 10):
     # resource.id/type required; domain.id for tenant isolation and
     # gen_ai.project.id for project ownership — written only when set.
-    resource_type = pick(ENV_RESOURCE_TYPE) or "agent"
+    resource_type = pick(ENV_RESOURCE_TYPE) or "api"
     domain_id = pick(ENV_DOMAIN_ID)
     project_id = pick(ENV_PROJECT_ID)
     agent_name = settings.get(ENV_AGENT_NAME, "") or agent_id
@@ -469,7 +560,7 @@ def main() -> bool:  # noqa: C901 - kept structurally identical to the examples 
 
     def _build_exporter():
         nonlocal exporter
-        if exporter is None:
+        if exporter is None or exporter.closed:
             from agentarts_instrumentation import (
                 ExporterConfig,
                 Projection,
@@ -494,20 +585,47 @@ def main() -> bool:  # noqa: C901 - kept structurally identical to the examples 
                 metrics=metrics_config,
             )
             _log_trace_enabled(export_config)
-            exporter = build_exporter(export_config)
+            exporter = _ResettableExporter(build_exporter(export_config))
         return exporter
 
     def _provider_has_exporter(provider, sdk_exporter) -> bool:
         """Check whether the provider already carries this SDK exporter
-        (guards against double export)."""
+        (guards against double export). Follows the ``.exporter`` chain, so
+        it also sees through the host's own wrapper around the override."""
         try:
             multi = getattr(provider, "_active_span_processor", None)
             for proc in getattr(multi, "_span_processors", ()) or ():
-                if getattr(proc, "span_exporter", None) is sdk_exporter:
-                    return True
+                current = getattr(proc, "span_exporter", None)
+                seen: set[int] = set()
+                while current is not None and id(current) not in seen:
+                    if current is sdk_exporter:
+                        return True
+                    seen.add(id(current))
+                    current = getattr(current, "exporter", None)
         except Exception:  # noqa: BLE001 - detection failure must not block
             pass
         return False
+
+    dedupe_warned: list[bool] = []
+
+    def _host_carries_exporter(orig_init, sdk_exporter) -> bool:
+        """Whether the host's shared runtime already carries the probe's
+        exporter. The host appends a processor for every exporter override
+        handed to an already initialized provider, so handing it over on a
+        second init would export every span twice (spec-team-trace §11)."""
+        try:
+            module = sys.modules.get(orig_init.__module__)
+            provider = module.get_observability_runtime()._provider
+        except Exception as exc:  # noqa: BLE001 - unknown host shape: keep exporting
+            if not dedupe_warned:
+                dedupe_warned.append(True)
+                print(
+                    f"{_TAG} cannot tell whether the host already carries the probe "
+                    f"exporter ({exc!r}); handing it over again may duplicate traces",
+                    file=sys.stderr,
+                )
+            return False
+        return provider is not None and _provider_has_exporter(provider, sdk_exporter)
 
     def _make_wrapper(orig_init):
         """Dual-mode wrapper: picks the injection style automatically
@@ -525,6 +643,7 @@ def main() -> bool:  # noqa: C901 - kept structurally identical to the examples 
                 result = orig_init(config, **kwargs)
                 if getattr(config, "enabled", True):
                     _enable_log_trace_lookup(settings)
+                    _install_heartbeat_metric_suppression()
                 return result
 
             # Host native OTLP already targets the AgentArts gateway:
@@ -561,7 +680,9 @@ def main() -> bool:  # noqa: C901 - kept structurally identical to the examples 
                         provider.add_span_processor(SimpleSpanProcessor(sdk_exporter))
                 return result
             if kwargs.get("span_exporter_override") is None:
-                kwargs["span_exporter_override"] = _build_exporter()
+                sdk_exporter = _build_exporter()
+                if not _host_carries_exporter(orig_init, sdk_exporter):
+                    kwargs["span_exporter_override"] = sdk_exporter
             return _init_then_enable(config, **kwargs)
 
         return _init_with_agentarts

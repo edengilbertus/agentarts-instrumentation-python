@@ -84,7 +84,7 @@ agentarts_project_id=<project_id>
 
 指标寄生在 trace 导出链路上（投影成功的 span 派生指标），不需要额外埋点；7 个指标全部是窗口 Gauge，
 每个采集周期（`export_interval_ms`，默认 60 秒）一个值。公共 label `resource_id` / `resource_type` /
-`probe_version` 由探针配置给出，`agentarts_project_id` 取自环境变量 `AGENTARTS_AGENT_PROJECT_ID`（可选），
+`probe_version` 由探针配置给出，`agentarts_agent_project_id` 取自环境变量 `AGENTARTS_AGENT_PROJECT_ID`（可选），
 `user_id` / `conversation_id` 取自 span。
 机制见 design.md §4.7，指标与 label 见 agentarts-semantics.md §4.3.10。
 
@@ -122,6 +122,7 @@ agentarts_project_id=<project_id>
 - **幂等**：宿主自建 TracerProvider 时，探针按 provider id 去重追加 processor；`span_exporter_override` 已有值时不覆盖。
 - **无害性**：无凭证进程静默跳过；包被卸载后残留 .pth 静默；注入任何失败只打一行 stderr，绝不阻塞宿主启动。
 - **延迟补丁**：探针在宿主 import 观测模块的瞬间打补丁，宿主 import 顺序与未装探针时完全一致（不会引发 fastmcp 半初始化类问题）。
+- **心跳回合不计入指标**：workswarm 心跳回合（`automation.kind=heartbeat`）里结束的 span 照常上报 trace，但该会话不派生指标；回合返回之后才结束的 span 仍会计入。宿主不是 workswarm 时无影响。
 
 ### 5.1 日志里的 OTel trace id
 

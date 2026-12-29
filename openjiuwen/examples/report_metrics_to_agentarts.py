@@ -48,18 +48,18 @@ def main() -> None:
     if not agent_id or not trace_token:
         raise SystemExit("Missing agent_resource_id / agentarts_agentops_apm_token")
 
-    common = {"gen_ai.resource.id": agent_id, "gen_ai.resource.type": "agent"}
+    common = {"gen_ai.resource.id": agent_id, "gen_ai.resource.type": "api"}
     endpoint = _env("agentarts_agentops_aom_exporter_endpoint")
     access_code = _env("agentarts_agentops_aom_access_code")
     project_id = _env("agentarts_project_id")
     prom_id = _env("agentarts_agentops_aom_prometheus_id")
     labels = {
         "resource_id": agent_id,
-        "resource_type": "agent",
+        "resource_type": "api",
         "probe_version": agentarts_instrumentation.openjiuwen.__version__,
     }
     if _env("AGENTARTS_AGENT_PROJECT_ID"):
-        labels["agentarts_project_id"] = _env("AGENTARTS_AGENT_PROJECT_ID")
+        labels["agentarts_agent_project_id"] = _env("AGENTARTS_AGENT_PROJECT_ID")
     metrics = None
     if endpoint and access_code and project_id and prom_id:
         metrics = MetricsConfig(
@@ -71,7 +71,7 @@ def main() -> None:
                 "promid": prom_id,
             },
             # Constant public labels; user_id / conversation_id are read from
-            # each span by the derivation. agentarts_project_id is optional.
+            # each span by the derivation. agentarts_agent_project_id is optional.
             attributes=labels,
         )
     else:

@@ -14,8 +14,10 @@
 
 | 平台字段 | 必填 | 派生规则（按优先级） |
 |---|---|---|
-| `gen_ai.span.kind` | 是 | 宿主已写该字段时不覆盖；否则按顺序判断，命中即止：① scope 为 `jiuwenswarm.agent` 且 `SpanKind.SERVER` 且 span 名以 `agent.` 开头 → `AGENT`（jiuwenswarm 自己的 run-root opener，不写任何根标记；0.2.4.beta5 / 0.2.5 的生产路径）；② `openjiuwen.trace.root=true` 或 `openjiuwen.trajectory.record.kind=turn` → `AGENT`；③ `openjiuwen.trajectory.record.kind=agent` → `WORKFLOW`（rail 层 task_iteration / invoke）；④ `gen_ai.tool.name` 存在或 `gen_ai.operation.name=execute_tool` → `TOOL`；⑤ `openjiuwen.trajectory.record.kind=step` 或 span 名匹配 `*.react_iteration.*` → `STEP`；⑥ `gen_ai.operation.name ∈ {chat, text_completion, generate_content}` → `LLM`；⑦ span 名匹配 `team.*` / `task.*` → `WORKFLOW`；都不命中则不写 |
+| `gen_ai.span.kind` | 是 | 宿主已写该字段时不覆盖；否则按顺序判断，命中即止：① scope 为 `jiuwenswarm.agent` 且 `SpanKind.SERVER` 且 span 名以 `agent.` 开头 → `AGENT`（jiuwenswarm 自己的 run-root opener，不写任何根标记；0.2.4.beta5 / 0.2.5 的生产路径）；② `openjiuwen.trace.root=true` 或 `openjiuwen.trajectory.record.kind=turn` → `AGENT`；③ `openjiuwen.trajectory.record.kind=agent` → `WORKFLOW`（rail 层 task_iteration / invoke）；集群模式下（同时 `gen_ai.operation.name=invoke_agent` 且带 `agentteam.member.name`）→ `AGENT`（§4.3.7a）；④ `gen_ai.tool.name` 存在或 `gen_ai.operation.name=execute_tool` → `TOOL`；⑤ `openjiuwen.trajectory.record.kind=step` 或 span 名匹配 `*.react_iteration.*` → `STEP`；⑥ `gen_ai.operation.name ∈ {chat, text_completion, generate_content}` → `LLM`；⑦ span 名以 `team.` 开头 → `AGENT`（team 根）；以 `task.` 开头 → `WORKFLOW`；都不命中则不写 |
 | `gen_ai.usage.total_tokens` | AGENT/LLM 必填 | 按 `input_tokens + output_tokens` 回填；AGENT 根没有 usage 时由 `_TraceTokenAggregator` 跨 span 聚合：先结束的 LLM span 累加 input/output，后结束的 AGENT 根消费总和并回写三个键（宿主已写的值绝不覆盖；实测验证：AGENT tokens = Σ LLM tokens）。两个 cache 键同样聚合（用户需求 2026-11-21）：`gen_ai.usage.cache_read.input_tokens` / `gen_ai.usage.cache_creation.input_tokens`（宿主 semconv 键，只在 LLM span 上写；探针把它们累加到 AGENT = Σ LLM） |
+| `gen_ai.input.messages`（span.input） | 推荐 | 带 `openjiuwen.span.input` 的 span：包成 `[{"role":"user","parts":[{"type":"text","content":…}]}]`；宿主信封（一段引导语 + 带齐 `source` / `timestamp` / `preferred_response_language` / `content` / `type` / `origin_kind` 的 JSON 对象，后面无内容）拆成内层 `content`，其余原样；宿主已写 `gen_ai.input.messages` 的不覆盖 |
+| `gen_ai.usage.*` / `gen_ai.input.messages`（集群 agent span） | AGENT 必填 | 集群模式下的 `task_iteration` / `invoke` span：token = 子树内 LLM span 合计；input = 子树内最早开始的 LLM 的 turn 输入（`_extract_turn_input`），子树里没有 LLM 时退回 `openjiuwen.span.input`；不消费 trace 级聚合 |
 | `gen_ai.agent.name` | AGENT 必填 | 取 `openjiuwen.agent.mode`，再取 `jiuwenswarm.mode`（旧入口根）；都没有则不写、不猜（可直接经 `Projection.attributes` 供给） |
 | `gen_ai.react.round` | 否 | `openjiuwen.turn.number` / span 名中 `react_iteration.N` 里的 N |
 | `gen_ai.skill.name` / `gen_ai.skill.id` / `gen_ai.skill.version` | 推荐（skill 被调用时 name 必须上报） | 从 TOOL span 的 `gen_ai.tool.call.arguments` 中的路径特征识别为 Skill 文档读取并派生（§4.3.5）；**不建独立 span**，与平台规范一致 |
@@ -115,8 +117,8 @@ openjiuwen 场景中，skill 加载/使用表现为**读取 `SKILL.md` 或 skill
 | 已消费的源键 | 消费点 |
 |---|---|
 | `openjiuwen.trace.root` / `trajectory.record.kind` / `agent.mode` / `turn.number` | kind 派生（§4.3.1）、显示名改写（§4.3.8，**先于裁剪执行**）、`gen_ai.agent.name` 派生、react round 派生 |
-| `openjiuwen.span.input` | 无消费者：turn 输入直接取 LLM span 自身的 `gen_ai.input.messages`（`_TurnInputAggregator`，§4.3.2）；该键仅见于历史文档 |
-| `openjiuwen.span.output`（0.1.20 契约） | 输出包装源 → `gen_ai.output.messages`（包装后弹出） |
+| `openjiuwen.span.input` | input 包装源 → `gen_ai.input.messages`（role user，原样不拆信封；宿主已写的不覆盖）。AGENT 根没有该键时仍按 `_TurnInputAggregator` 取 LLM span 的 turn 输入 |
+| `openjiuwen.span.output`（0.1.20 契约） | 输出包装源 → `gen_ai.output.messages`（包装后弹出）；team 模式的 agent span（team 根、集群 agent span）写的是 `output` / `result_type` / `termination_reason` 三键结果信封时，拆成 `output` 原文 |
 | `langfuse.observation.output`（0.1.16 契约） | run span 无 span.output 时，从其 dict 包装提取 AGENT 最终答案（`_extract_langfuse_output`）。**实测到两种宿主写入形态**（均非严格 JSON；经捕获的调试输出确认）：形态 A，双引号 + 裸换行控制字符（f-string 拼接产物）→ `json.loads(strict=False)`；形态 B，**单引号 Python dict repr**（`str(dict)` 产物，换行是字面 `\n` 转义序列）→ JSON 必然失败；用 `ast.literal_eval` 兜底（无代码执行风险）。两级解析都失败则按缺失处理——绝不写脏值。另实测：宿主偶尔直接写 `gen_ai.output.messages`（带自己的 `finish_reason`，含裸换行）——已有值不覆盖，直通 |
 | `openjiuwen.gen_ai.response.time_to_first_token_ms`（0.1.20）/ `gen_ai.response.time_to_first_token_ms`（0.1.16 无前缀键，命名空间裁剪不可达） | rename 源 → `gen_ai.response.time_to_first_token`（float → int 取整）；无前缀键同时列入 `AGENTARTS_DROP_ATTRS`，兜住两代键共存时的 rename 跳过残留 |
 
@@ -149,15 +151,23 @@ trace 详情 393KB）。preset 对 events 应用**白名单**：只保留宿主�
 `None` = 有意过滤；`TransformingSpanExporter` 跳过该 span（区别于 transform 异常时
 回退原始 span，design.md §4.4）。
 
-**悬空 task_iteration 标记的结构感知裁剪**（2026-11-17 实测修订，`_ParentRefRegistry`）：
-task_iteration span 在两代宿主中扮演结构上不同的角色——容器（0.1.20/develop）：react
-轮挂在其下（子 span 的 parent 指向它）；丢弃它会让 react 轮变孤儿、破坏平台树——
-必须保留；悬空标记（0.1.16/dev-stable）：react 轮直接挂在 AGENT 根上；该 span 无子
-引用、无语义属性（平台 span 类型空白）——纯噪声，不上报。识别利用 OTel"子 span 先于
-父结束；投影按结束顺序处理"：每个 span 在投影时记录其父 span id（容量 4096 的有界
+**按 tracer scope / 名字前缀裁剪**（集群模式只留主干，2026-12-28）：scope 为
+`openjiuwen.agent_teams.observability.monitor` 的 span（team monitor 的任务、`.created`、
+状态子 span、`member.*`、`msg.*`、`event.*`、`team.cleaned` / `team.completed`）和 scope 为
+`openjiuwen.extensions.observability.context` 的 span（`compaction.completed`）不上报；
+名字以 `gw.` / `team-` 开头的网关与 workswarm 内部 span 也不上报。scope 精确匹配：team 根的
+scope 没有 `.monitor`，LLM span 的没有 `.context`。
+
+**悬空 task_iteration 标记的结构感知裁剪**（2026-11-17 实测修订，2026-12-29 改为不依赖
+投影顺序，`_ParentRefRegistry`）：每个 span 在投影时记录其父 span id（容量 4096 的有界
 FIFO）；task_iteration span 被投影时检查自身 id 是否被引用——被引用 → 保留（显示名
-`task N`）；未被引用 → 整 span 过滤。对两种形态都安全，无需版本探测（实测：dev-stable
-平台树收敛为 AGENT→react step N→LLM/TOOL）。
+`task N`）；未被引用且没有任何 agent 属性（`gen_ai.operation.name` /
+`openjiuwen.trajectory.record.kind` / `gen_ai.agent.name` 都没有）→ 整 span 过滤。
+
+带 agent 属性的 task_iteration 一律保留：宿主可能在同一时刻结束它和它唯一的子 span，
+先投影到谁取决于宿主，按投影顺序丢父会让子 span 变孤儿（2026-12-29 原始抓取证实）。
+代价：0.1.16/dev-stable 的悬空标记也带 `invoke_agent` / `record.kind=agent`，以后会上报
+成没有子 span 的 `task N` 节点。
 
 ### 4.3.7a 显示名压缩（只改写投影克隆的 name）
 
@@ -169,7 +179,9 @@ FIFO）；task_iteration span 被投影时检查自身 id 是否被引用——�
 - `agent.{type}.task_iteration.N` → `task N`；
 - `agent.{type}.react_iteration.N` → `react step N`（轮号同时经
   `gen_ai.react.round` 属性传递，§4.3.1）；
+- team 根 `team.<team_name>`（kind=AGENT）→ `invoke_agent openjiuwen team`（team 名里的 session id 无展示价值）；
 - TOOL / LLM 及非 `agent.*` 名称原样保留。
+- 集群 agent span（kind=AGENT 且 `record.kind=agent`）→ `gen_ai.agent.name`（如 `team-leader`）；没有 agent 名时沿用上面的 invoke / task N 规则。
 
 `clone_readable_span` 增加了可选 `name` 参数承载改写；trace/span id、父链等身份字段
 不受影响，本地轨迹库仍收到原始名称。kind / react.round 派生先于改写运行（使用原始
@@ -195,6 +207,11 @@ ERROR"；实测（trace c2acd7**[已脱敏]**：web_search 失败 → fetch_webp
 
 多根 trace 上由先到达的第一个 AGENT span 消费（与 token/input 聚合器同一限制）。
 
+集群 agent span（§4.3.7a）不消费 trace 级登记，改按自己的子树：子树内最后一次失败之后没有
+成功的业务子 span → 该 agent span 升级为 ERROR（描述同上文）；已恢复的写
+`gen_ai.error.recovered`。team 根（kind=AGENT）按 trace 级消费，规则同上；它自己的状态不进
+登记，否则根最后的 OK 会把前面的失败都标成已恢复。
+
 ### 4.3.10 指标派生（指标通道；design.md §4.7）
 
 输入是**投影后的克隆**（平台语义已齐备）；7 个指标全部是窗口 Gauge，值只含本采集周期
@@ -202,7 +219,7 @@ ERROR"；实测（trace c2acd7**[已脱敏]**：web_search 失败 → fetch_webp
 指标与告警统计设计》（2026-12-17 版）。
 
 公共 label（每个数据点都带）：`resource_id`、`resource_type`、`probe_version` 必填，来自
-`MetricsConfig.attributes`；`agentarts_project_id` 可选（探针读环境变量 `AGENTARTS_AGENT_PROJECT_ID`，
+`MetricsConfig.attributes`；`agentarts_agent_project_id` 可选（探针读环境变量 `AGENTARTS_AGENT_PROJECT_ID`，
 变量名精确匹配）；`user_id`、`conversation_id` 每 span 读
 （`gen_ai.user.id` / `gen_ai.conversation.id`），取不到写 `other` 并各告警一次。
 
@@ -225,6 +242,12 @@ span → label：
 | TOOL | `TOOL` | 不写（工具名不进指标） |
 | STEP | `STEP` | 不写 |
 | MEMORY | `MEMORY` | 不写（宿主当前无来源） |
+
+**心跳回合不派生指标**（2026-12-28）：workswarm 的心跳回合里结束的 span 照常导出到 trace，
+但 `derive_agentarts_metrics` 直接返回，AOM 里不增加任何数据点。探针包住
+`AgentRuntime.run_heartbeat`（await 整个心跳回合，不含调度器的收尾），执行期间把会话 id
+记进一个进程内的集合，返回时移除。回合结束之后才结束的 span（如会话未暂停时一直开着的
+team 根）不在此列。
 | WORKFLOW / 其他 / 缺失 | 不产出 | |
 
 规则：
@@ -242,7 +265,7 @@ span → label：
 查询模型（PromQL，按 `span_kind` 分组）：
 
 ```promql
-sum by(resource_id, resource_type, agentarts_project_id, span_kind)(
+sum by(resource_id, resource_type, agentarts_agent_project_id, span_kind)(
   sum_over_time(genai_call_count{span_kind=~"AGENT|LLM|TOOL|STEP|MEMORY"}[5m]))
 ```
 

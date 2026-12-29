@@ -179,7 +179,7 @@ def test_team_scenario_root_projection(make_span):
     """Team trace root: trace-root kind priority (AGENT), leader answer
     extracted to gen_ai.output.messages, team-identity duplicates trimmed."""
     root = _project_team_trace(make_span)["root"]
-    assert root.name == "team.alpha"  # non-agent./tool. names pass through
+    assert root.name == "invoke_agent openjiuwen team"  # team root: fixed name (spec §13)
     assert root.attributes["gen_ai.span.kind"] == "AGENT"
     assert root.attributes["gen_ai.output.messages"] == json.dumps(
         [{"role": "assistant", "parts": [{"type": "text", "content": LEADER_ANSWER}]}],

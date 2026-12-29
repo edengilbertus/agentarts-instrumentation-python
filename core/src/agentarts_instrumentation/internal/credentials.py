@@ -39,7 +39,7 @@ ENV_METRIC_ENDPOINT = "agentarts_agentops_aom_exporter_endpoint"
 ENV_METRIC_TOKEN = "agentarts_agentops_aom_access_code"
 ENV_METRIC_PROM_ID = "agentarts_agentops_aom_prometheus_id"
 ENV_AOM_ENABLE = "agentarts_agentops_otel_agent_aom_enable"
-#: Source of the optional ``agentarts_project_id`` metric label. A different
+#: Source of the optional ``agentarts_agent_project_id`` metric label. A different
 #: variable from the lowercase access one above (the header's projectid), so
 #: it is matched by exact name only.
 ENV_LABEL_PROJECT_ID = "AGENTARTS_AGENT_PROJECT_ID"
