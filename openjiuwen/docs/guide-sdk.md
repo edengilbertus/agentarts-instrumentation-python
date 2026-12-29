@@ -19,7 +19,7 @@
 | `agentarts_agentops_apm_exporter_endpoint` | ✓ | 接入网关，如 `https://apm-access.cn-southwest-2.myhuaweicloud.com` |
 | `agent_resource_id` | ✓ | Agent 资源 ID（写入 `gen_ai.resource.id`） |
 | `agentarts_agent_name` |  | 调用链详情展示名（写入 `gen_ai.agent.name`；不设时等于 `agent_resource_id`） |
-| `resource_type` |  | 默认 `agent` |
+| `resource_type` |  | 默认 `api` |
 | `agent_domain_id` |  | 租户隔离（写入 `domain.id`） |
 | `agentarts_project_id` |  | 写入 `gen_ai.project.id` |
 | `agentarts_user_id` |  | 写入 `gen_ai.user.id` |

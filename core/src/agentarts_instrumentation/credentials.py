@@ -37,7 +37,7 @@ class AccessSettings:
     token: str = ""
     resource_id: str = ""
     endpoint: str = DEFAULT_ENDPOINT
-    resource_type: str = "agent"
+    resource_type: str = "api"
     domain_id: str = ""
     project_id: str = ""
     agent_name: str = ""
@@ -90,7 +90,7 @@ def load_access_settings(default_env_file: str = "") -> AccessSettings:
         token=pick(ENV_TOKEN),
         resource_id=pick(ENV_RESOURCE_ID),
         endpoint=pick(ENV_ENDPOINT) or DEFAULT_ENDPOINT,
-        resource_type=pick(ENV_RESOURCE_TYPE) or "agent",
+        resource_type=pick(ENV_RESOURCE_TYPE) or "api",
         domain_id=pick(ENV_DOMAIN_ID),
         project_id=pick(ENV_PROJECT_ID),
         agent_name=settings.get(ENV_AGENT_NAME, ""),

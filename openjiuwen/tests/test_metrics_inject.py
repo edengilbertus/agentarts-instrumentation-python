@@ -38,14 +38,14 @@ def test_metrics_config_from_complete_settings():
     }
     assert config.attributes == {
         "resource_id": "agent-1",
-        "resource_type": "agent",
+        "resource_type": "api",
         "probe_version": __version__,
     }
 
 
 def test_project_id_label_comes_from_its_own_variable():
     config = inj._metrics_config(_settings(**{inj.ENV_LABEL_PROJECT_ID: "label-project"}), "agent-1")
-    assert config.attributes["agentarts_project_id"] == "label-project"
+    assert config.attributes["agentarts_agent_project_id"] == "label-project"
 
 
 def test_resource_type_comes_from_settings():

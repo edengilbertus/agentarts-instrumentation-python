@@ -209,7 +209,7 @@ def _metrics_config(settings: dict[str, str], agent_id: str):
     # span by the derivation.
     attributes = {
         L_RESOURCE_ID: agent_id,
-        L_RESOURCE_TYPE: settings.get(ENV_RESOURCE_TYPE) or "agent",
+        L_RESOURCE_TYPE: settings.get(ENV_RESOURCE_TYPE) or "api",
         L_PROBE_VERSION: __version__,
     }
     if settings.get(ENV_LABEL_PROJECT_ID):
@@ -409,6 +409,67 @@ def _enable_log_trace_lookup(settings: dict[str, str]) -> None:
     _LOG_TRACE_ENABLED = True
 
 
+#: workswarm's runtime heartbeat owner: ``AgentRuntime.run_heartbeat`` awaits
+#: one heartbeat turn under its deadline, without the scheduler's finalization.
+_HEARTBEAT_RUNTIME_MODULE = "jiuwenswarm.runtime.service"
+_HEARTBEAT_RUNTIME_CLASS = "AgentRuntime"
+_HEARTBEAT_RUN_METHOD = "run_heartbeat"
+_HEARTBEAT_PATCH_ATTR = "_agentarts_heartbeat_metric_suppression"
+_HEARTBEAT_SUPPRESSION_DONE = False
+_HEARTBEAT_SUPPRESSION_WARNED = False
+
+
+def _wrap_heartbeat_run(orig):
+    """Wrap one heartbeat turn: while it executes, the session's spans derive
+    no metrics."""
+    from .metrics import (
+        heartbeat_turn_enter,
+        heartbeat_turn_exit,
+        heartbeat_turn_suppressed,
+    )
+
+    async def wrapper(self, request, *args, **kwargs):
+        session_id = str(getattr(request, "session_id", "") or "")
+        if not session_id:
+            return await orig(self, request, *args, **kwargs)
+        heartbeat_turn_enter(session_id)
+        try:
+            return await orig(self, request, *args, **kwargs)
+        finally:
+            suppressed = heartbeat_turn_suppressed(session_id)
+            heartbeat_turn_exit(session_id)
+            print(
+                f"{_TAG} heartbeat turn ended: session {session_id}, "
+                f"{suppressed} span(s) suppressed",
+                file=sys.stderr,
+            )
+
+    return wrapper
+
+
+def _install_heartbeat_metric_suppression() -> None:
+    """Heartbeat turns keep exporting spans but derive no metrics.
+
+    Best-effort: any failure prints one line and leaves the current behavior
+    (metrics still derived); retried on the next host init until installed.
+    """
+    global _HEARTBEAT_SUPPRESSION_DONE, _HEARTBEAT_SUPPRESSION_WARNED
+    if _HEARTBEAT_SUPPRESSION_DONE:
+        return
+    try:
+        module = importlib.import_module(_HEARTBEAT_RUNTIME_MODULE)
+        cls = getattr(module, _HEARTBEAT_RUNTIME_CLASS)
+        orig = getattr(cls, _HEARTBEAT_RUN_METHOD)
+        if not getattr(cls, _HEARTBEAT_PATCH_ATTR, False):
+            setattr(cls, _HEARTBEAT_RUN_METHOD, _wrap_heartbeat_run(orig))
+            setattr(cls, _HEARTBEAT_PATCH_ATTR, True)
+        _HEARTBEAT_SUPPRESSION_DONE = True
+    except Exception as exc:  # noqa: BLE001 - injection failure must not block startup
+        if not _HEARTBEAT_SUPPRESSION_WARNED:
+            _HEARTBEAT_SUPPRESSION_WARNED = True
+            print(f"{_TAG} heartbeat metric suppression not installed: {exc}", file=sys.stderr)
+
+
 def main() -> bool:  # noqa: C901 - kept structurally identical to the examples version on purpose
     """Register the deferred injection hook; returns whether armed."""
     settings = _load_settings(default_env_file=_default_env_file())
@@ -445,7 +506,7 @@ def main() -> bool:  # noqa: C901 - kept structurally identical to the examples 
     # Platform common attributes (official field mapping table 10):
     # resource.id/type required; domain.id for tenant isolation and
     # gen_ai.project.id for project ownership — written only when set.
-    resource_type = pick(ENV_RESOURCE_TYPE) or "agent"
+    resource_type = pick(ENV_RESOURCE_TYPE) or "api"
     domain_id = pick(ENV_DOMAIN_ID)
     project_id = pick(ENV_PROJECT_ID)
     agent_name = settings.get(ENV_AGENT_NAME, "") or agent_id
@@ -525,6 +586,7 @@ def main() -> bool:  # noqa: C901 - kept structurally identical to the examples 
                 result = orig_init(config, **kwargs)
                 if getattr(config, "enabled", True):
                     _enable_log_trace_lookup(settings)
+                    _install_heartbeat_metric_suppression()
                 return result
 
             # Host native OTLP already targets the AgentArts gateway:

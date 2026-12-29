@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from collections.abc import Mapping
 from typing import Any
 
@@ -51,6 +52,50 @@ from opentelemetry.trace import StatusCode
 from .preset import _as_int
 
 logger = logging.getLogger(__name__)
+
+#: Sessions whose heartbeat (automation) turn is executing right now: their
+#: spans are exported (trace) but derive no metrics (spec-team-trace.md §10).
+#: session id -> running heartbeat turns / spans whose metrics were skipped.
+#: Process-wide on purpose — the turn's spans end in whichever task the
+#: session runner uses, so a ContextVar around the request is not visible.
+_heartbeat_sessions: dict[str, dict[str, int]] = {}
+_heartbeat_lock = threading.Lock()
+
+
+def heartbeat_turn_enter(session_id: str) -> None:
+    with _heartbeat_lock:
+        entry = _heartbeat_sessions.setdefault(session_id, {"depth": 0, "suppressed": 0})
+        entry["depth"] += 1
+
+
+def heartbeat_turn_exit(session_id: str) -> None:
+    with _heartbeat_lock:
+        entry = _heartbeat_sessions.get(session_id)
+        if entry is None:
+            return
+        entry["depth"] -= 1
+        if entry["depth"] <= 0:
+            del _heartbeat_sessions[session_id]
+
+
+def heartbeat_turn_suppressed(session_id: str) -> int:
+    """Spans of *session_id* whose metrics were skipped so far this turn."""
+    with _heartbeat_lock:
+        entry = _heartbeat_sessions.get(session_id)
+        return entry["suppressed"] if entry else 0
+
+
+def _in_heartbeat_turn(attrs: Mapping[str, Any]) -> bool:
+    session_id = attrs.get(K_CONVERSATION_ID) or attrs.get("session.id")
+    if not session_id:
+        return False
+    with _heartbeat_lock:
+        entry = _heartbeat_sessions.get(str(session_id))
+        if entry is None:
+            return False
+        entry["suppressed"] += 1
+        return True
+
 
 #: Projected span kinds the platform counts. The host emits no MEMORY span
 #: today; it is listed so such a span is counted if one ever appears.
@@ -139,6 +184,8 @@ def _error_type(attrs: Mapping[str, Any], kind: str, span: ReadableSpan) -> str:
 
 def derive_agentarts_metrics(span: ReadableSpan, attrs: Mapping[str, Any]):
     """Yield ``(metric, window delta, labels)`` for one projected span."""
+    if _in_heartbeat_turn(attrs):
+        return
     kind = attrs.get(K_SPAN_KIND)
     if kind not in _KINDS:
         return
@@ -177,4 +224,9 @@ def derive_agentarts_metrics(span: ReadableSpan, attrs: Mapping[str, Any]):
             yield M_TOKEN_USAGE, tokens, {**labels, L_USAGE_TYPE: usage_type}
 
 
-__all__ = ["derive_agentarts_metrics"]
+__all__ = [
+    "derive_agentarts_metrics",
+    "heartbeat_turn_enter",
+    "heartbeat_turn_exit",
+    "heartbeat_turn_suppressed",
+]
