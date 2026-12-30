@@ -1127,7 +1127,9 @@ def _apply_agentarts(
                 if turn_input:
                     attrs[K_INPUT_MESSAGES] = turn_input
                 else:
-                    wrapped_input = _wrap_messages(_unwrap_host_envelope(attrs.get(K_OJ_SPAN_INPUT)), "user")
+                    wrapped_input = _wrap_messages(
+                        _unwrap_host_envelope(attrs.get(K_OJ_SPAN_INPUT)), "user"
+                    )
                     if wrapped_input is not None:
                         attrs[K_INPUT_MESSAGES] = wrapped_input
             tokens = _subtree.take_tokens(span_id)
